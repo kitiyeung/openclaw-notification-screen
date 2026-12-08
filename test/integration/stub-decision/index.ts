@@ -1,5 +1,5 @@
 // Same wiring as ../../index.ts, but the decision is a stub: notifications that mention
-// "Charging" score 0.05 (noise), everything else 0.9. Registered under the real plugin id so the
+// "Charging" are category system (noise), everything else message. Registered under the real plugin id so the
 // block notice text matches. run.sh copies this folder and ../../src into a temp dir first, because
 // the gateway loads a plugin only from inside its own root. Used only by the integration run.
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
@@ -14,7 +14,7 @@ export default definePluginEntry({
     const screen = createScreen({
       config,
       log: (l) => api.logger.info(l),
-      decide: async (note) => ({ probability: note.text.includes("Charging") ? 0.05 : 0.9 }),
+      decide: async (note) => (note.text.includes("Charging") ? { category: "system", probability: 0.95 } : { category: "message", probability: 0.9 }),
     });
     api.on("before_agent_run", (e: any, c: any) => screen.beforeAgentRun(e, c));
     api.on("message_sending", (e: any, c: any) => screen.messageSending(e, c));

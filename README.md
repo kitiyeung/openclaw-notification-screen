@@ -17,16 +17,20 @@ documented `before_agent_run` gate instead.
 - `before_agent_run` is in scope only for `trigger: "event"` on the configured session
   (default `agent:main:main`) whose prompt starts with `Notification posted (node=` or
   `Notification removed (node=`. Everything else gets `{ outcome: "pass" }` synchronously.
-- A posting asks `api.runtime.decisions.evaluate` one Boolean question with the package and the
-  notification text as state. A probability below `threshold` is noise. A removal carries no news
-  and is screened in live mode without asking the model.
+- A posting asks `api.runtime.decisions.evaluate` one `choice` question with the package and the
+  notification text as state: which of ten kinds it is (message, money, security, schedule,
+  delivery, promo, social, media, system, news). A posting whose chosen kind is in
+  `noiseCategories` (default promo, social, media, system, news) is noise. Navigation sits in
+  `schedule`, so a trip in progress always reaches the agent. A removal carries no news and is
+  screened in live mode without asking the model.
 - A block ends the turn as failed and OpenClaw sends `Your message could not be sent: … (blocked by
   notification-screen)` to the session's route. The plugin's `message_sending` hook cancels exactly
   that text on that session, and nothing else.
 - Fails open. A decision error, an `unavailable` result, a malformed answer or a decision slower
   than `decisionTimeoutMs` passes the turn. The gate itself fails closed in OpenClaw (a handler
   that throws blocks every turn of the session), so the handler never throws or rejects.
-- Logs carry package, verdict, probability and duration, never the title or text, plus a daily
+- Logs carry package, verdict, chosen kind, its probability and duration, never the title or text,
+  plus a daily
   line: `notification-screen: handled=<n> declined=<m> errors=<e>`.
 
 A screened notification leaves two short records in the session transcript (the block text and a
@@ -36,7 +40,8 @@ notification text is not kept.
 ## Requirements
 
 - OpenClaw 2026.11.8 or later.
-- A decision model, such as `@openclaw/onnx` with `gliclass-edge-v3.0`, selected for the agent.
+- A decision model selected for the agent. The tested choice is `@openclaw/onnx` with
+  `gliner2.5-base-v1`, which runs on the gateway's CPU, so notification text stays on the host.
   Without one every evaluation is `unavailable` and the plugin passes everything.
 - `plugins.entries.notification-screen.hooks.allowConversationAccess: true`.
 
@@ -62,7 +67,7 @@ openclaw plugins enable notification-screen
           "allowConversationAccess": true,
           "timeouts": { "before_agent_run": 12000 }
         },
-        "config": { "mode": "shadow", "decisionTimeoutMs": 4000, "threshold": 0.5 }
+        "config": { "mode": "shadow", "decisionTimeoutMs": 4000 }
       }
     }
   }
@@ -73,8 +78,8 @@ openclaw plugins enable notification-screen
 |---|---|---|
 | `mode` | `shadow` | `shadow` evaluates and logs but always passes. `live` blocks noise. |
 | `decisionTimeoutMs` | `4000` | The plugin's own limit on one decision, well under the hook budget. |
-| `threshold` | `0.5` | Probability of "needed" below which a posting is noise. |
-| `question` | built in | The Boolean question put to the decision model: `instructions`, and `criteria.true` and `criteria.false` describing what is needed and what is noise. Omitted parts use the built-in wording; tune it here, no code change. |
+| `noiseCategories` | `promo, social, media, system, news` | The kinds that are noise. Names that are not categories are ignored. |
+| `question` | built in | The choice question put to the decision model: `instructions`, and `categories`, a map of 2 to 20 kind names to a one-line description each. Custom categories replace the built-in set as a whole; tune the wording here, no code change. |
 | `sessionKey` | `agent:main:main` | The session whose notification turns are screened. |
 
 Run in `shadow` mode first and compare the logged verdicts with what you would have wanted. Undo
@@ -84,7 +89,12 @@ at any point by disabling the plugin.
 
 ```bash
 npm test                      # unit tests, Node 22.18+ (runs TypeScript directly)
+npm run check:dist            # dist/ is src/ compiled; CI runs both
 ```
+
+The unit tests replay the made-up bake-off set's `gliner2.5-base-v1` answers
+(`test/fixtures/`) through the plugin's mapping, so a change to the default noise kinds that
+would break the accuracy gate fails the tests.
 
 `test/integration/` runs the plugin on a throwaway OpenClaw gateway with its own state directory, a
 fake phone node and a mock Telegram Bot API; see its README. It never touches a real gateway.
