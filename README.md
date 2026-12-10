@@ -15,7 +15,7 @@ documented `before_agent_run` gate instead.
 ## How it works
 
 - `before_agent_run` is in scope only for `trigger: "event"` on the configured session
-  (default `agent:main:main`) whose prompt starts with `Notification posted (node=` or
+  (default `agent:main:notifications`) whose prompt starts with `Notification posted (node=` or
   `Notification removed (node=`. Everything else gets `{ outcome: "pass" }` synchronously.
 - A posting asks `api.runtime.decisions.evaluate` one `choice` question with the package and the
   notification text as state: which of ten kinds it is (message, money, security, schedule,
@@ -23,23 +23,47 @@ documented `before_agent_run` gate instead.
   `noiseCategories` (default promo, social, media, system, news) is noise. Navigation sits in
   `schedule`, so a trip in progress always reaches the agent. A removal carries no news and is
   screened in live mode without asking the model.
-- A block ends the turn as failed and OpenClaw sends `Your message could not be sent: … (blocked by
-  notification-screen)` to the session's route. The plugin's `message_sending` hook cancels exactly
-  that text on that session, and nothing else.
+- A block ends the turn as failed and OpenClaw writes `Your message could not be sent: … (blocked by
+  notification-screen)` to the session's route. The notifications session has no chat route, so
+  nothing is sent anywhere. The plugin registers no `message_sending` hook: Telegram turns off live
+  previews (the draft, the self-updating progress line and `/reasoning stream`) for every chat while
+  any plugin has one.
 - Fails open. A decision error, an `unavailable` result, a malformed answer or a decision slower
   than `decisionTimeoutMs` passes the turn. The gate itself fails closed in OpenClaw (a handler
   that throws blocks every turn of the session), so the handler never throws or rejects.
 - Logs carry package, verdict, chosen kind, its probability and duration, never the title or text,
-  plus a daily
-  line: `notification-screen: handled=<n> declined=<m> errors=<e>`.
+  plus a daily line: `notification-screen: handled=<n> declined=<m> errors=<e>`.
 
-A screened notification leaves two short records in the session transcript (the block text and a
-`run-failed-before-reply` record) and a `notification event not delivered … failed` log line. The
-notification text is not kept.
+A screened notification leaves two short records in the notifications session's transcript (the
+block text and a `run-failed-before-reply` record) and a `notification event not delivered …
+failed` log line, never in the owner's main session. The notification text is not kept.
+
+## The notifications session
+
+Screening works on a session of the main agent that has no chat route, so the owner's chat and its
+live previews are untouched:
+
+1. In the OpenClaw Android app, set **Route Session Key** (Notification forwarding) to
+   `agent:main:notifications`. Forwarded notifications then land in that session instead of
+   `agent:main:main`.
+2. The plugin screens that session by default. Set `sessionKey` only to use another one.
+3. A notification the screen passes runs as an ordinary main-agent turn in that session. Its reply
+   has no chat route, so the agent tells the owner with its `message` tool when the notification
+   needs them; its instructions say so.
+
+Passed notifications no longer share the main chat's history.
+
+Keeping `sessionKey` on a session that has a chat route works in `shadow` mode only. In `live` mode
+the block notice would reach that chat, because the plugin no longer cancels it.
+
+Android app builds whose Notifications settings have no Route Session Key field send no session
+key, so OpenClaw puts forwarded notifications on the system agent's main session (for example
+`agent:main:main`). With such a build, run the plugin in `shadow` mode with `sessionKey` set to that
+session until a route to a session with no chat route exists.
 
 ## Requirements
 
-- OpenClaw 2026.11.8 or later.
+- OpenClaw 2026.11.10 or later.
 - A decision model selected for the agent. The tested choice is `@openclaw/onnx` with
   `gliner2.5-base-v1`, which runs on the gateway's CPU, so notification text stays on the host.
   Without one every evaluation is `unavailable` and the plugin passes everything.
@@ -80,7 +104,7 @@ openclaw plugins enable notification-screen
 | `decisionTimeoutMs` | `4000` | The plugin's own limit on one decision, well under the hook budget. |
 | `noiseCategories` | `promo, social, media, system, news` | The kinds that are noise. Names that are not categories are ignored. |
 | `question` | built in | The choice question put to the decision model: `instructions`, and `categories`, a map of 2 to 20 kind names to a one-line description each. Custom categories replace the built-in set as a whole; tune the wording here, no code change. |
-| `sessionKey` | `agent:main:main` | The session whose notification turns are screened. |
+| `sessionKey` | `agent:main:notifications` | The session whose notification turns are screened. It must be the session the phone app routes notifications to. |
 
 Run in `shadow` mode first and compare the logged verdicts with what you would have wanted. Undo
 at any point by disabling the plugin.

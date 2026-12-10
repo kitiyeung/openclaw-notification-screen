@@ -25,7 +25,7 @@
       },
       "sessionKey": {
         "type": "string",
-        "default": "agent:main:main"
+        "default": "agent:main:notifications"
       },
       "noiseCategories": {
         "type": "array",
