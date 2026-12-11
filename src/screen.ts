@@ -7,48 +7,80 @@ export type Mode = "shadow" | "live";
 
 export interface Question {
   instructions: string;
-  criteria: { true: string; false: string };
+  /** Category name -> one-line description. The decision model picks one. */
+  categories: Record<string, string>;
 }
 
+/**
+ * The 10-category question from the stage 0 bake-off (nebuchadnezzar#1400), with one change:
+ * navigation moved from `system` to `schedule`, because a trip in progress tells the assistant
+ * the owner is moving and must not be screened.
+ */
 export const DEFAULT_QUESTION: Question = {
-  instructions:
-    "Does the owner or their assistant need to know about this phone notification right now?",
-  criteria: {
-    true: "A message from a person, an alert, a delivery, a security, banking or account event, a calendar or reminder, or anything time-sensitive that a person should act on or know about",
-    false: "Routine noise: media playback and now-playing updates (music, podcasts, video), an ongoing status, a progress bar, charging or connection state, a repeated update, a promotion or other app chatter",
+  instructions: "Which kind of phone notification is this, for the phone's owner?",
+  categories: {
+    message: "a real person writing or calling the owner directly: chat, SMS, direct message, email from a person, missed call, voicemail",
+    money: "the owner's own money moved or is due: payment, deposit, bill, refund, card declined, invoice, investment executed, tax, insurance renewal",
+    security: "a code, sign-in, password or account change, fraud or breach alert, scam, home alarm, door camera, smoke or leak, emergency warning, tracker",
+    schedule: "calendar event, reminder, appointment, flight, ride arriving, navigation or a trip in progress",
+    delivery: "parcel or order on the way, delivered or ready to collect",
+    promo: "marketing, offer, sale, upsell, coupon, rate-us prompt, app nag",
+    social: "likes, follows, feeds, group or channel chatter not addressed to the owner, someone else's birthday, trending",
+    media: "now playing, new episode, download finished, game, photo memories",
+    system: "phone or app status: battery, update, sync, VPN, connected, timer, appliance finished",
+    news: "headlines, scores, newsletter, digest, weather forecast",
   },
 };
+
+/** A notification whose chosen category is one of these is noise. */
+export const DEFAULT_NOISE: readonly string[] = ["promo", "social", "media", "system", "news"];
 
 export interface ScreenConfig {
   mode: Mode;
   question: Question;
+  noiseCategories: string[];
   decisionTimeoutMs: number;
-  threshold: number;
   sessionKey: string;
 }
 
 export const DEFAULT_CONFIG: ScreenConfig = {
   mode: "shadow",
   question: DEFAULT_QUESTION,
+  noiseCategories: [...DEFAULT_NOISE],
   decisionTimeoutMs: 4000,
-  threshold: 0.5,
   sessionKey: "agent:main:notifications",
 };
 
 const text = (v: unknown, d: string) =>
   typeof v === "string" && v.trim().length > 0 && v.length <= 1000 ? v : d;
 
-/** A question needs all three texts; any invalid part falls back to its default. */
+const CATEGORY_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
+
+/** Custom categories replace the defaults only as a whole valid set of 2 to 20. */
+function resolveCategories(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return DEFAULT_QUESTION.categories;
+  const entries = Object.entries(raw as Record<string, unknown>);
+  const ok =
+    entries.length >= 2 &&
+    entries.length <= 20 &&
+    entries.every(([k, v]) => CATEGORY_NAME.test(k) && text(v, "") !== "");
+  return ok ? Object.fromEntries(entries as [string, string][]) : DEFAULT_QUESTION.categories;
+}
+
 function resolveQuestion(raw: unknown): Question {
   const r = raw && typeof raw === "object" ? (raw as Record<string, any>) : {};
-  const c = r.criteria && typeof r.criteria === "object" ? r.criteria : {};
   return {
     instructions: text(r.instructions, DEFAULT_QUESTION.instructions),
-    criteria: {
-      true: text(c.true, DEFAULT_QUESTION.criteria.true),
-      false: text(c.false, DEFAULT_QUESTION.criteria.false),
-    },
+    categories: resolveCategories(r.categories),
   };
+}
+
+/** Noise names that are not categories are dropped; nothing valid falls back to the defaults. */
+function resolveNoise(raw: unknown, categories: Record<string, string>): string[] {
+  const known = (list: readonly unknown[]) =>
+    [...new Set(list.filter((n): n is string => typeof n === "string" && Object.hasOwn(categories, n)))];
+  const given = Array.isArray(raw) ? known(raw) : [];
+  return given.length > 0 ? given : known(DEFAULT_NOISE);
 }
 
 /** Invalid or missing values fall back to the defaults, never throw. */
@@ -56,11 +88,12 @@ export function resolveConfig(raw: unknown): ScreenConfig {
   const r = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const num = (v: unknown, lo: number, hi: number, d: number) =>
     typeof v === "number" && Number.isFinite(v) && v >= lo && v <= hi ? v : d;
+  const question = resolveQuestion(r.question);
   return {
     mode: r.mode === "live" ? "live" : "shadow",
-    question: resolveQuestion(r.question),
+    question,
+    noiseCategories: resolveNoise(r.noiseCategories, question.categories),
     decisionTimeoutMs: num(r.decisionTimeoutMs, 100, 10000, DEFAULT_CONFIG.decisionTimeoutMs),
-    threshold: num(r.threshold, 0, 1, DEFAULT_CONFIG.threshold),
     sessionKey:
       typeof r.sessionKey === "string" && r.sessionKey ? r.sessionKey : DEFAULT_CONFIG.sessionKey,
   };
@@ -89,6 +122,8 @@ export function parseNotification(prompt: unknown): ParsedNotification | undefin
 }
 
 export interface Verdict {
+  category: string;
+  /** The model's probability for the chosen category. */
   probability: number;
 }
 
@@ -97,19 +132,24 @@ export type Evaluate = (
   options: Record<string, unknown>,
 ) => Promise<{ status: string; result?: { answers?: Record<string, any> } } | undefined>;
 
-
-/** Ask the decision model one Boolean question. Throws on anything but an ok outcome. */
+/** Ask the decision model one choice question. Throws on anything but an ok, known choice. */
 export async function askDecision(
   evaluate: Evaluate,
   note: { pkg: string; text: string },
   opts: { agentId?: string; timeoutMs: number; signal?: AbortSignal; question?: Question },
 ): Promise<Verdict> {
+  const question = opts.question ?? DEFAULT_QUESTION;
   const outcome = await evaluate(
-    { state: { package: note.pkg, notification: note.text }, questions: { needed: { type: "boolean", ...(opts.question ?? DEFAULT_QUESTION) } } },
+    {
+      state: `app: ${note.pkg}\ntext: ${note.text}`,
+      questions: {
+        kind: { type: "choice", instructions: question.instructions, criteria: question.categories },
+      },
+    },
     {
       agentId: opts.agentId,
       purpose: "notification.screen",
-      rubricVersion: "1",
+      rubricVersion: "2",
       timeoutMs: opts.timeoutMs,
       signal: opts.signal,
     },
@@ -117,12 +157,13 @@ export async function askDecision(
   if (!outcome || outcome.status !== "ok") {
     throw new Error(`decision ${outcome?.status ?? "missing"}`);
   }
-  const answer = outcome.result?.answers?.needed;
-  const p = answer?.probabilityTrue;
-  if (answer?.type !== "boolean" || typeof p !== "number" || !Number.isFinite(p)) {
+  const answer = outcome.result?.answers?.kind;
+  const category = answer?.choice;
+  if (answer?.type !== "choice" || typeof category !== "string" || !Object.hasOwn(question.categories, category)) {
     throw new Error("decision answer malformed");
   }
-  return { probability: p };
+  const p = answer.probabilities?.[category];
+  return { category, probability: typeof p === "number" && Number.isFinite(p) ? p : Number.NaN };
 }
 
 export interface Counts {
@@ -161,13 +202,13 @@ export function createScreen(deps: Deps) {
         }, config.decisionTimeoutMs);
       });
       const verdict = await Promise.race([decide(note, ctl.signal), timeout]);
-      const noise = verdict.probability < config.threshold;
+      const noise = config.noiseCategories.includes(verdict.category);
       const ms = Date.now() - started;
       counts.handled++;
       if (noise) counts.declined++;
       log(
         `notification-screen: package=${note.pkg} verdict=${noise ? "no" : "yes"} ` +
-          `p=${verdict.probability.toFixed(3)} ms=${ms} mode=${config.mode}`,
+          `category=${verdict.category} p=${verdict.probability.toFixed(3)} ms=${ms} mode=${config.mode}`,
       );
       return noise && config.mode === "live" ? block : pass;
     } catch (e) {

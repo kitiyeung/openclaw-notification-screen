@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  BLOCK_MESSAGE, DEFAULT_QUESTION, askDecision, createScreen, parseNotification, resolveConfig,
+  BLOCK_MESSAGE, DEFAULT_NOISE, DEFAULT_QUESTION, askDecision, createScreen, parseNotification, resolveConfig,
 } from "../src/screen.ts";
 
 // Made-up notifications in the shape OpenClaw forwards.
@@ -10,12 +10,12 @@ const posted = (pkg: string, body = "Order shipped - Your parcel is on the way")
 const removed = (pkg: string) => `Notification removed (node=n1 key=k1 package=${pkg})\n\nRuntime: x`;
 const EVENT = { trigger: "event", sessionKey: "agent:main:notifications" };
 
-function build(overrides: Record<string, unknown>, decide: (...a: any[]) => Promise<{ probability: number }>) {
+function build(overrides: Record<string, unknown>, decide: (...a: any[]) => Promise<{ category: string; probability: number }>) {
   const lines: string[] = [];
   const screen = createScreen({ config: resolveConfig(overrides), decide: decide as any, log: (l) => lines.push(l) });
   return { screen, lines };
 }
-const p = (v: number) => async () => ({ probability: v });
+const as = (category: string, probability = 0.8) => async () => ({ category, probability });
 
 test("parse: posted extracts package and text, drops runtime footer", () => {
   assert.deepEqual(parseNotification(posted("com.example.shop")), {
@@ -34,7 +34,7 @@ test("parse: malformed notification prompt still parses without throwing", () =>
 });
 
 test("scope: out-of-scope turns pass synchronously (no promise)", () => {
-  const { screen } = build({ mode: "live" }, p(0));
+  const { screen } = build({ mode: "live" }, as("promo"));
   const cases: [any, any][] = [
     [{ prompt: "hi there" }, EVENT],
     [{ prompt: posted("a.b") }, { trigger: "user", sessionKey: "agent:main:notifications" }],
@@ -53,30 +53,36 @@ test("scope: out-of-scope turns pass synchronously (no promise)", () => {
   assert.equal(screen.counts.handled, 0);
 });
 
-test("live: low probability blocks with the plugin message", async () => {
-  const { screen, lines } = build({ mode: "live" }, p(0.1));
+test("live: a noise category blocks with the plugin message", async () => {
+  const { screen, lines } = build({ mode: "live" }, as("system", 0.9));
   const r = await screen.beforeAgentRun({ prompt: posted("com.example.vpn", "Connected - tap to disconnect") }, EVENT);
   assert.equal((r as any).outcome, "block");
   assert.equal((r as any).message, BLOCK_MESSAGE);
   assert.deepEqual(screen.counts, { handled: 1, declined: 1, errors: 0 });
-  assert.match(lines[0]!, /package=com\.example\.vpn verdict=no p=0\.100/);
+  assert.match(lines[0]!, /package=com\.example\.vpn verdict=no category=system p=0\.900/);
 });
-test("live: high probability passes; threshold is honoured", async () => {
-  const { screen } = build({ mode: "live", threshold: 0.7 }, p(0.6));
+test("live: kept categories pass, schedule and delivery included", async () => {
+  for (const c of ["message", "money", "security", "schedule", "delivery"]) {
+    const { screen } = build({ mode: "live" }, as(c));
+    assert.deepEqual(await screen.beforeAgentRun({ prompt: posted("a.b") }, EVENT), { outcome: "pass" }, c);
+    assert.deepEqual(screen.counts, { handled: 1, declined: 0, errors: 0 });
+  }
+});
+test("live: noiseCategories decides what is screened", async () => {
+  const { screen } = build({ mode: "live", noiseCategories: ["delivery"] }, as("delivery"));
   assert.equal(((await screen.beforeAgentRun({ prompt: posted("a.b") }, EVENT)) as any).outcome, "block");
-  const hi = build({ mode: "live" }, p(0.9));
-  assert.deepEqual(await hi.screen.beforeAgentRun({ prompt: posted("a.b") }, EVENT), { outcome: "pass" });
-  assert.deepEqual(hi.screen.counts, { handled: 1, declined: 0, errors: 0 });
+  const promo = build({ mode: "live", noiseCategories: ["delivery"] }, as("promo"));
+  assert.deepEqual(await promo.screen.beforeAgentRun({ prompt: posted("a.b") }, EVENT), { outcome: "pass" });
 });
 test("live: removal blocks without asking the model", () => {
   let asked = 0;
-  const { screen } = build({ mode: "live" }, async () => { asked++; return { probability: 1 }; });
+  const { screen } = build({ mode: "live" }, async () => { asked++; return { category: "message", probability: 1 }; });
   const r = screen.beforeAgentRun({ prompt: removed("a.b") }, EVENT);
   assert.equal((r as any).outcome, "block");
   assert.equal(asked, 0);
 });
 test("shadow (default): always passes but counts and logs the would-be verdict", async () => {
-  const { screen, lines } = build({}, p(0.01));
+  const { screen, lines } = build({}, as("promo"));
   assert.deepEqual(await screen.beforeAgentRun({ prompt: posted("a.b") }, EVENT), { outcome: "pass" });
   assert.deepEqual(screen.beforeAgentRun({ prompt: removed("a.b") }, EVENT), { outcome: "pass" });
   assert.deepEqual(screen.counts, { handled: 2, declined: 2, errors: 0 });
@@ -87,10 +93,9 @@ test("fail open: decide rejects, throws synchronously, or returns junk", async (
   for (const decide of [
     async () => { throw new Error("boom"); },
     () => { throw new Error("sync boom"); },
-    async () => ({ probability: Number.NaN }),
+    async () => ({ category: 5 }),
   ]) {
     const { screen } = build({ mode: "live" }, decide as any);
-    // NaN < threshold is false, so it passes too
     assert.deepEqual(await screen.beforeAgentRun({ prompt: posted("a.b") }, EVENT), { outcome: "pass" });
   }
   const { screen } = build({ mode: "live" }, async () => { throw new Error("boom"); });
@@ -112,21 +117,21 @@ test("fail open: a decision slower than decisionTimeoutMs passes and aborts the 
 });
 
 test("logs never carry title or text", async () => {
-  const { screen, lines } = build({ mode: "live" }, p(0.2));
+  const { screen, lines } = build({ mode: "live" }, as("social"));
   await screen.beforeAgentRun({ prompt: posted("a.b", "Alice - secret meeting at 5pm") }, EVENT);
   assert.ok(lines.length > 0);
   for (const l of lines) assert.doesNotMatch(l, /Alice|secret|meeting/);
   assert.ok(!screen.dailyLine().includes("Alice"));
 });
 test("daily line format and reset", async () => {
-  const { screen } = build({ mode: "live" }, p(0.2));
+  const { screen } = build({ mode: "live" }, as("social"));
   await screen.beforeAgentRun({ prompt: posted("a.b") }, EVENT);
   assert.equal(screen.dailyLine(), "notification-screen: handled=1 declined=1 errors=0");
   assert.equal(screen.dailyLine(), "notification-screen: handled=0 declined=0 errors=0");
 });
 
 test("no send hook: the screen exposes nothing that cancels or edits outgoing messages", () => {
-  const { screen } = build({}, p(1));
+  const { screen } = build({}, as("message"));
   assert.deepEqual(Object.keys(screen).sort(), ["beforeAgentRun", "counts", "dailyLine"]);
 });
 test("config: the screened session defaults to the notifications session, not the owner's main chat", () => {
@@ -135,49 +140,74 @@ test("config: the screened session defaults to the notifications session, not th
 });
 
 test("config: invalid values fall back to defaults", () => {
-  assert.deepEqual(resolveConfig({ mode: "bogus", decisionTimeoutMs: -1, threshold: 7, sessionKey: "" }), resolveConfig(undefined));
+  assert.deepEqual(resolveConfig({ mode: "bogus", decisionTimeoutMs: -1, noiseCategories: "x", sessionKey: "" }), resolveConfig(undefined));
   assert.equal(resolveConfig({ mode: "live" }).mode, "live");
 });
 
-test("askDecision: ok boolean answer returns probabilityTrue; builds one boolean question", async () => {
+const ok = (choice: string, p = 0.7) => ({
+  status: "ok", result: { answers: { kind: { type: "choice", choice, probabilities: { [choice]: p } } } },
+});
+test("askDecision: builds one choice question over the categories; returns the choice", async () => {
   let seen: any;
-  const v = await askDecision(async (req, opts) => {
-    seen = { req, opts };
-    return { status: "ok", result: { answers: { needed: { type: "boolean", probabilityTrue: 0.8 } } } };
-  }, { pkg: "a.b", text: "t" }, { timeoutMs: 1234 });
-  assert.equal(v.probability, 0.8);
-  assert.equal(seen.req.questions.needed.type, "boolean");
-  assert.deepEqual(seen.req.state, { package: "a.b", notification: "t" });
+  const v = await askDecision(async (req, opts) => { seen = { req, opts }; return ok("promo", 0.8); },
+    { pkg: "a.b", text: "t" }, { timeoutMs: 1234 });
+  assert.deepEqual(v, { category: "promo", probability: 0.8 });
+  assert.deepEqual(seen.req.questions.kind, {
+    type: "choice", instructions: DEFAULT_QUESTION.instructions, criteria: DEFAULT_QUESTION.categories,
+  });
+  assert.equal(seen.req.state, "app: a.b\ntext: t");
   assert.equal(seen.opts.timeoutMs, 1234);
+  assert.equal(seen.opts.purpose, "notification.screen");
 });
-test("default question names media playback as noise and a message as needed", () => {
-  assert.match(DEFAULT_QUESTION.criteria.false, /media playback|now-playing/);
-  assert.match(DEFAULT_QUESTION.criteria.false, /charging/);
-  assert.match(DEFAULT_QUESTION.criteria.true, /message from a person/);
-  assert.deepEqual(resolveConfig({}).question, DEFAULT_QUESTION);
-});
-test("config: a custom question is used and sent to the decision model", async () => {
-  const q = { instructions: "Custom?", criteria: { true: "yes text", false: "no text" } };
-  assert.deepEqual(resolveConfig({ question: q }).question, q);
-  let sent: any;
-  await askDecision(async (req) => {
-    sent = req;
-    return { status: "ok", result: { answers: { needed: { type: "boolean", probabilityTrue: 0.5 } } } };
-  }, { pkg: "a", text: "b" }, { timeoutMs: 1, question: q });
-  assert.deepEqual(sent.questions.needed, { type: "boolean", ...q });
-});
-test("config: invalid question parts fall back to their defaults", () => {
-  const q = resolveConfig({ question: { instructions: "", criteria: { true: 5, false: "kept" } } }).question;
-  assert.equal(q.instructions, DEFAULT_QUESTION.instructions);
-  assert.equal(q.criteria.true, DEFAULT_QUESTION.criteria.true);
-  assert.equal(q.criteria.false, "kept");
-  assert.deepEqual(resolveConfig({ question: "nonsense" }).question, DEFAULT_QUESTION);
-});
-test("askDecision: unavailable, missing and malformed answers throw", async () => {
+test("askDecision: unavailable, missing, malformed and unknown choices throw", async () => {
   for (const out of [
     { status: "unavailable" }, undefined, { status: "ok", result: { answers: {} } },
-    { status: "ok", result: { answers: { needed: { type: "score", score: 1 } } } },
+    { status: "ok", result: { answers: { kind: { type: "boolean", probabilityTrue: 1 } } } },
+    ok("not-a-category"), ok("toString"), ok("constructor"),
   ]) {
     await assert.rejects(askDecision(async () => out as any, { pkg: "a", text: "b" }, { timeoutMs: 1 }));
   }
+});
+test("default question: the bake-off categories, navigation kept, noise as tested", () => {
+  assert.deepEqual(Object.keys(DEFAULT_QUESTION.categories),
+    ["message", "money", "security", "schedule", "delivery", "promo", "social", "media", "system", "news"]);
+  assert.deepEqual([...DEFAULT_NOISE], ["promo", "social", "media", "system", "news"]);
+  // A trip in progress tells the assistant the owner is moving: it must sit in a kept category.
+  assert.match(DEFAULT_QUESTION.categories.schedule!, /navigation/);
+  for (const n of DEFAULT_NOISE) assert.doesNotMatch(DEFAULT_QUESTION.categories[n]!, /navigation/);
+  assert.deepEqual(resolveConfig({}).question, DEFAULT_QUESTION);
+});
+test("config: custom categories and noise are used and sent to the model", async () => {
+  const q = { instructions: "Kind?", categories: { needed: "the owner needs it", chatter: "anything else" } };
+  const c = resolveConfig({ question: q, noiseCategories: ["chatter", "promo"] });
+  assert.deepEqual(c.question, q);
+  assert.deepEqual(c.noiseCategories, ["chatter"]);
+  let sent: any;
+  await askDecision(async (req) => { sent = req; return ok("needed"); }, { pkg: "a", text: "b" }, { timeoutMs: 1, question: q });
+  assert.deepEqual(sent.questions.kind.criteria, q.categories);
+});
+test("config: invalid question parts and noise fall back", () => {
+  for (const categories of [{ only: "one" }, { Bad: "x", ok: "y" }, { a: "x", b: 5 }, ["a", "b"], "nonsense"]) {
+    assert.deepEqual(resolveConfig({ question: { categories } }).question.categories, DEFAULT_QUESTION.categories);
+  }
+  assert.equal(resolveConfig({ question: { instructions: "" } }).question.instructions, DEFAULT_QUESTION.instructions);
+  assert.deepEqual(resolveConfig({ noiseCategories: ["nope", "constructor"] }).noiseCategories, [...DEFAULT_NOISE]);
+  // Custom categories with no default noise name in them screen nothing rather than guess.
+  assert.deepEqual(resolveConfig({ question: { categories: { a: "x", b: "y" } } }).noiseCategories, []);
+});
+
+// The stage 0 bake-off answers of gliner2.5-base-v1 (made-up notifications, gold label and the
+// model's choice). The plugin's mapping must reproduce the result that passed the gate.
+test("bake-off replay: the mapping reproduces gliner2.5-base-v1's gate result", async () => {
+  const { readFileSync } = await import("node:fs");
+  const rows = readFileSync(new URL("./fixtures/bakeoff-gliner2.5-base-v1.jsonl", import.meta.url), "utf8")
+    .split("\n").filter(Boolean).map((l) => JSON.parse(l) as { gold: string; pred: string });
+  const noise = new Set(resolveConfig({}).noiseCategories);
+  const critical = rows.filter((r) => ["message", "money", "security"].includes(r.gold));
+  const noisy = rows.filter((r) => noise.has(r.gold));
+  const wrong = critical.filter((r) => noise.has(r.pred)).length;
+  const screened = noisy.filter((r) => noise.has(r.pred)).length;
+  assert.deepEqual([wrong, critical.length, screened, noisy.length], [2, 322, 173, 285]);
+  assert.ok(wrong / critical.length <= 0.01, "at most 1 in 100 critical screened");
+  assert.ok(screened / noisy.length >= 0.5, "at least half the noise screened");
 });

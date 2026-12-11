@@ -5,11 +5,20 @@
 // helpers are found by the export name they carry; the client comes from the public plugin SDK.
 import { readdirSync, readFileSync } from "node:fs";
 const DIST = process.env.OPENCLAW_DIST;
-const findChunk = (prefix, exportName) => {
-  const f = readdirSync(DIST).find((n) => n.startsWith(prefix) && n.endsWith(".mjs") &&
-    new RegExp(`export\\{[^}]*(?<![\\w])${exportName}(?!\\s+as\\b)[^}]*\\}\\s*;?\\s*$`).test(readFileSync(`${DIST}/${n}`, "utf8").slice(-2000)));
-  if (!f) throw new Error(`no ${prefix}* chunk exports ${exportName}`);
-  return import(`file://${DIST}/${f}`);
+// The gateway closes a node whose version differs from its own, so the phone reports the package's.
+const VERSION = JSON.parse(readFileSync(`${DIST}/../package.json`, "utf8")).version;
+// A chunk exports a helper either by its own name or minified (`name as r`), so this returns every
+// export of the chunk under its own name either way.
+const findChunk = async (prefix, exportName) => {
+  for (const n of readdirSync(DIST).filter((n) => n.startsWith(prefix) && n.endsWith(".mjs"))) {
+    const block = /export\{([^}]*)\}\s*;?\s*$/.exec(readFileSync(`${DIST}/${n}`, "utf8").slice(-2000))?.[1];
+    const entries = block?.split(",").map((e) => e.trim().split(/\s+as\s+/)) ?? [];
+    if (entries.some(([local]) => local === exportName)) {
+      const mod = await import(`file://${DIST}/${n}`);
+      return Object.fromEntries(entries.map(([local, alias]) => [local, mod[alias ?? local]]));
+    }
+  }
+  throw new Error(`no ${prefix}* chunk exports ${exportName}`);
 };
 const { GatewayClient } = await import(`file://${DIST}/plugin-sdk/gateway-runtime.js`);
 const { loadOrCreateDeviceIdentityAsync } = await findChunk("device-identity-async-", "loadOrCreateDeviceIdentityAsync");
@@ -18,7 +27,7 @@ const [, , mode, ...rest] = process.argv;
 const id = await loadOrCreateDeviceIdentityAsync();
 const c = new GatewayClient({
   url: "ws://127.0.0.1:28789", token: "throwaway-test-token-123456",
-  clientName: NAMES.NODE_HOST, clientDisplayName: "fake-phone", clientVersion: "2026.11.10",
+  clientName: NAMES.NODE_HOST, clientDisplayName: "fake-phone", clientVersion: VERSION,
   platform: "linux", mode: MODES.NODE, role: "node", scopes: [], caps: [], commands: ["notifications.list"],
   deviceIdentity: id,
   onHelloOk: async () => {

@@ -23,40 +23,42 @@
         "maximum": 10000,
         "default": 4000
       },
-      "threshold": {
-        "type": "number",
-        "minimum": 0,
-        "maximum": 1,
-        "default": 0.5
-      },
       "sessionKey": {
         "type": "string",
         "default": "agent:main:notifications"
       },
+      "noiseCategories": {
+        "type": "array",
+        "description": "Categories whose notifications are noise. Names that are not categories are ignored. Default: promo, social, media, system, news.",
+        "items": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+        },
+        "minItems": 1,
+        "maxItems": 20,
+        "uniqueItems": true
+      },
       "question": {
         "type": "object",
         "additionalProperties": false,
-        "description": "The Boolean question asked of the decision model for each posted notification. Omitted parts use the built-in wording.",
+        "description": "The choice question asked of the decision model for each posted notification. Omitted parts use the built-in wording. Custom categories replace the built-in set as a whole.",
         "properties": {
           "instructions": {
             "type": "string",
             "minLength": 1,
             "maxLength": 1000
           },
-          "criteria": {
+          "categories": {
             "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "true": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 1000
-              },
-              "false": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 1000
-              }
+            "minProperties": 2,
+            "maxProperties": 20,
+            "propertyNames": {
+              "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+            },
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1000
             }
           }
         }

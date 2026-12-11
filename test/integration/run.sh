@@ -22,14 +22,14 @@ starts() { grep -c "^started.*--session-id" "$W/claude-starts.log" 2>/dev/null; 
 
 node "$HERE/mock-telegram.mjs" "$W/tg.log" "$W/trigger" >/dev/null 2>&1 & PIDS+=($!)
 
-config() { # $1 = plugin load path
+config() { # $1 = plugin load path, $2 = mode (default live), $3 = screened session (default the notifications session)
 cat > "$OPENCLAW_CONFIG_PATH" <<JSON
 { "gateway": { "mode": "local", "port": 28789, "bind": "loopback", "auth": { "mode": "token", "token": "$TOKEN" } },
   "agents": { "defaults": { "model": "anthropic/claude-opus-5-5", "models": { "anthropic/claude-opus-5-5": { "agentRuntime": { "id": "claude-cli" } } } } },
   "channels": { "telegram": { "enabled": true, "botToken": "123456:TEST", "apiRoot": "http://127.0.0.1:28790", "dmPolicy": "allowlist", "allowFrom": ["4242"] } },
   "plugins": { "load": { "paths": ["$1"] }, "entries": { "notification-screen": { "enabled": true,
     "hooks": { "allowConversationAccess": true, "timeouts": { "before_agent_run": 12000 } },
-    "config": { "mode": "live", "decisionTimeoutMs": 1000, "sessionKey": "$NOTES" } } } } }
+    "config": { "mode": "${2:-live}", "decisionTimeoutMs": 1000, "sessionKey": "${3:-$NOTES}" } } } } }
 JSON
 }
 start_gateway() { # $1 = stub mode
@@ -40,6 +40,7 @@ start_gateway() { # $1 = stub mode
 }
 stop_gateway() { kill "$GW"; wait "$GW" 2>/dev/null; sleep 2; }
 phone() { node "$HERE/fake-phone.mjs" notify "$1" > /dev/null 2>&1; }
+phone_default() { PHONE_SESSION_KEY= phone "$1"; }   # no Route Session Key: OpenClaw picks the system agent's main session
 logs() { cat "$W"/state/logs/*.log 2>/dev/null | python3 -c "
 import sys,json
 for l in sys.stdin:
@@ -55,14 +56,15 @@ burst() { python3 -c "
 import json
 print(json.dumps([{'change':'posted','key':f'b{i}','packageName':'com.example.charge','title':'Charging','text':f'Charging, {i}%'} for i in range($1)]))"; }
 # the plugin as a throwaway gateway loads it, with the decision model replaced by a stub: notifications
-# that mention "Charging" score 0.05 (noise), everything else 0.9. Everything else is the real index.ts.
+# that mention "Charging" are kind `system` (noise), everything else `message`. Everything else is the
+# real index.ts.
 stub_plugin() {
   mkdir -p "$W/stub-plugin" && cp -r "$HERE/stub-decision/." "$W/stub-plugin/" && cp -r "$REPO/src" "$REPO/openclaw.plugin.json" "$W/stub-plugin/" && cp -r "$REPO/skills" "$W/stub-plugin/"
   python3 - "$REPO/index.ts" "$W/stub-plugin/index.ts" <<'PY'
 import re, sys
 src = open(sys.argv[1]).read()
 out, n = re.subn(r"decide: \(note, signal\) =>.*?\n    \}\);",
-  'decide: async (note: any) => ({ probability: note.text.includes("Charging") ? 0.05 : 0.9 }),\n    });', src, flags=re.S)
+  'decide: async (note: any) => ({ category: note.text.includes("Charging") ? "system" : "message", probability: 0.9 }),\n    });', src, flags=re.S)
 if n != 1: sys.exit("index.ts no longer has the decide block the harness replaces")
 open(sys.argv[2], "w").write(out)
 PY
@@ -121,4 +123,27 @@ S0=$(starts)
 phone '[{"change":"posted","key":"n9","packageName":"com.example.charge","title":"Charging","text":"Charging, 90%"}]'; sleep 8
 [ "$(starts)" -eq "$S0" ] && check "screening still drops a notification while live drafts are on" ok || check "screening still drops a notification while live drafts are on" "started"
 stop_gateway
+
+echo "== phase 4: shadow mode on $MAIN, phone sends no session key"
+config "$W/stub-plugin" shadow "$MAIN"; start_gateway fail
+S0=$(starts); T0=$(tg_lines); B0=$(blocked_records $MAIN)
+phone_default '[{"change":"posted","key":"s1","packageName":"com.example.charge","title":"Charging","text":"Charging, 70%"}]'; sleep 8
+logs | grep -q "package=com.example.charge verdict=no category=system .*mode=shadow" && check "shadow verdict logged for $MAIN" ok || check "shadow verdict logged for $MAIN" missing
+[ "$(starts)" -gt "$S0" ] && check "shadow mode passes a noise notification: the model starts" ok || check "shadow mode passes a noise notification: the model starts" "no start"
+[ "$(blocked_records $MAIN)" -eq "$B0" ] && [ "$(notice_count)" -eq 0 ] && check "shadow mode leaves no block record in $MAIN and sends no notice" ok \
+  || check "shadow mode leaves no block record in $MAIN and sends no notice" "blocked=$(( $(blocked_records $MAIN) - B0 )) notices=$(notice_count)"
+stop_gateway
+
+# Residue check (nebuchadnezzar#1400): live mode on a session that has a chat route. Off by default,
+# because the plugin documents this setup as unsupported; RESIDUE=1 runs it to see what OpenClaw does.
+if [ -n "${RESIDUE:-}" ]; then
+  echo "== phase 5: live mode on $MAIN, phone sends no session key (residue check)"
+  config "$W/stub-plugin" live "$MAIN"; start_gateway fail
+  S0=$(starts); N0=$(notice_count); B0=$(blocked_records $MAIN)
+  phone_default '[{"change":"posted","key":"r1","packageName":"com.example.charge","title":"Charging","text":"Charging, 60%"}]'; sleep 10
+  [ "$(starts)" -eq "$S0" ] && check "live mode on $MAIN starts no model for noise" ok || check "live mode on $MAIN starts no model for noise" "started"
+  [ "$(blocked_records $MAIN)" -eq "$B0" ] && check "no block record in $MAIN" ok || check "no block record in $MAIN" "$(( $(blocked_records $MAIN) - B0 )) added"
+  [ "$(notice_count)" -eq "$N0" ] && check "no block notice reaches Telegram" ok || check "no block notice reaches Telegram" "$(( $(notice_count) - N0 )) sent"
+  stop_gateway
+fi
 exit $FAIL

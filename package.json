@@ -13,7 +13,8 @@
   "scripts": {
     "build": "tsc",
     "prepack": "npm run build",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "check:dist": "tsc && git diff --exit-code -- dist"
   },
   "openclaw": {
     "extensions": [
